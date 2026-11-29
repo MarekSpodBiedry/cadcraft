@@ -63,7 +63,7 @@ fn blank(s: &str) -> bool {
     s.replace("\\~", " ").chars().all(char::is_whitespace)
 }
 
-/// Approximate box of an MTEXT, from its attachment point, width and line count.
+/// Approximate box of an MTEXT, from its attachment point and formatted visible runs.
 fn mtext_box(t: &crate::MText) -> Bounds2 {
     // Measure the text the MTEXT shows: inline codes (`{\fArial|b0;...}`, `\H0.8x;`) draw nothing, and a text
     // with nothing to show takes no room, wherever the MTEXT comes from (entity, attribute, leader).
@@ -71,12 +71,9 @@ fn mtext_box(t: &crate::MText) -> Bounds2 {
     if blank(&plain) {
         return Bounds2::EMPTY;
     }
-    let lines = plain.split('\n').count().max(1);
-    let longest = plain.split('\n').map(|l| l.chars().count()).max().unwrap_or(1);
-    let estimate = t.height * 0.8 * longest as f64;
+    let (estimate, mut h) = cadcraft_geom::mtext_size(&t.contents, t.height);
     // The wrap width only narrows the box: a garbage width must not stretch the drawing extents (#2465).
     let mut w = if t.width > 0.0 { t.width.min(estimate) } else { estimate };
-    let mut h = t.height * 1.66 * lines as f64;
     if let Some(c) = t.columns.as_ref().filter(|_| t.width > 0.0) {
         // Columns side by side, the text flowing down each in turn.
         w = c.total_width(t.width);
@@ -394,7 +391,8 @@ mod tests {
     fn mtext_without_width_is_measured_by_its_shown_text() {
         let plain = bounds(EntityKind::MText(mtext("AB", 0.0)));
         let coded = bounds(EntityKind::MText(mtext("{\\fArial|b0|i0|c0|p34;\\H0.8x;\\W0.9;AB}", 0.0)));
-        assert_eq!(coded, plain);
+        assert!((coded.width() - plain.width() * 0.8 * 0.9).abs() < 1e-9);
+        assert!((coded.height() - plain.height() * 0.8).abs() < 1e-9);
         let two_lines = bounds(EntityKind::MText(mtext("{\\fArial|b0;A}\\P{\\C1;B}", 0.0)));
         assert_eq!(two_lines.max.x, bounds(EntityKind::MText(mtext("A\\PB", 0.0))).max.x);
     }
@@ -424,6 +422,32 @@ mod tests {
     fn a_narrow_mtext_wrap_width_still_sets_the_box_width() {
         let b = bounds(EntityKind::MText(mtext("A LONG LINE OF WRAPPING TEXT", 5.0)));
         assert!((b.max.x - b.min.x - 5.0).abs() < 1e-9, "width {}", b.max.x - b.min.x);
+    }
+
+    #[test]
+    fn mtext_extents_compound_relative_heights_and_restore_group_formats() {
+        let width = |contents: &str| bounds(EntityKind::MText(mtext(contents, 0.0))).width();
+        let half = width(r"\H0.5x;ABCD");
+        let quarter = width(r"\H0.5x;\H0.5x;ABCD");
+        let grouped = width(r"{\H0.5x;\H0.5x;AB}CD");
+        assert!(quarter < half && half < grouped && grouped < width("ABCD"));
+        let absolute = width(r"\H0.5;\H2;ABCD");
+        assert!(absolute > width(r"\H0.5;\H2x;ABCD") && absolute < width("ABCD"));
+        assert!(width(r"\H999999;ABCD") <= width(r"\H999999x;ABCD"));
+    }
+    #[test]
+    fn mtext_extents_compound_widths_and_bound_formats() {
+        let width = |contents: &str| bounds(EntityKind::MText(mtext(contents, 0.0))).width();
+        let near = |actual: f64, expected: f64| assert!((actual - expected).abs() < 1e-8, "{actual} != {expected}");
+        let plain = width("ABCD");
+        near(width(r"\W0.5x;\W0.5X;ABCD"), plain * 0.25);
+        near(width(r"\W0.5;\W2;ABCD"), plain * 2.0);
+        near(width(r"{\W0.5;AB}CD"), plain * 0.75);
+        near(width(r"\W99x;\W99x;ABCD"), plain * 100.0);
+        near(width(r"\W0.02x;\W0.02x;ABCD"), plain * 0.01);
+        near(width(r"\H999999;ABCD"), plain * 1000.0);
+        near(width(r"\H0.000001;ABCD"), plain * 0.001);
+        near(width(r"\HNaN;\W0;ABCD"), plain);
     }
 
     #[test]
